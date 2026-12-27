@@ -11,6 +11,7 @@ SCRIPT_NAME="wellness_reminder.py"
 BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${HOME}/.config/wellness-reminder"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
+AUTOSTART_FILE="${HOME}/.config/autostart/wellness-reminder.desktop"
 SCRIPT_PATH="${BIN_DIR}/${SCRIPT_NAME}"
 SERVICE_PATH="${SYSTEMD_USER_DIR}/${SERVICE_NAME}"
 
@@ -31,6 +32,14 @@ if [ -f "${SERVICE_PATH}" ]; then
     echo "  ✅ 服务已停止并移除"
 else
     echo "  ℹ️  服务文件不存在, 跳过"
+fi
+
+# --- 移除 XFCE 自启动项 ---
+if [ -f "${AUTOSTART_FILE}" ]; then
+    echo ""
+    echo ">> 删除 XFCE 自启动项..."
+    rm -vf "${AUTOSTART_FILE}"
+    echo "  ✅ 自启动项已删除"
 fi
 
 # --- 移除 Python 脚本 ---

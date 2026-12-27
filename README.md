@@ -1,13 +1,13 @@
 # Wellness Reminder — 健康提醒 & 系统监控服务
 
-一个 Ubuntu 桌面系统服务，定时提醒站立走动，同时监控系统健康状态（CPU/内存/磁盘/journalctl 日志），并通过桌面通知推送。
+一个 Ubuntu 桌面系统服务，定时推送英文单词与系统健康状态（CPU/内存/磁盘/journalctl 日志），并通过桌面通知提醒。
 
 ## 功能概览
 
 | 功能 | 说明 |
 |------|------|
-| 🏃 **运动提醒** | 每小时提醒站立活动（21:00–07:00 静默） |
-| 📖 **单词推送** | 附带一个随机英文单词（音标 + 词性释义），按艾宾浩斯遗忘曲线复习 |
+| ⏰ **定时提醒** | 每小时推送一次通知（21:00–07:00 静默） |
+| 📖 **单词推送** | 通知开头显示一个随机英文单词（音标 + 词性释义），按艾宾浩斯遗忘曲线复习 |
 | 📊 **系统监控** | 检查 CPU / 内存 / 磁盘使用率 |
 | 📋 **日志告警** | 监控 journalctl 系统级警告/错误，智能过滤噪音 |
 | 🔔 **桌面通知** | 通过 `notify-send` 推送，异常时提升 urgency |
@@ -15,7 +15,7 @@
 
 ## 系统要求
 
-- **操作系统**: Ubuntu 桌面版（GNOME 或其他支持 `notify-send` 的环境）
+- **操作系统**: Ubuntu 桌面版（XFCE：通知由 xfce4-notifyd 提供；GNOME 等支持 `notify-send` 的环境亦可）
 - **依赖**: `python3`、`libnotify-bin`（提供 `notify-send`）
 - **权限**: 需 `sudo` 权限安装（linger 配置），运行无需 root
 
@@ -34,7 +34,8 @@ bash install.sh
 - 安装依赖 (`libnotify-bin`)
 - 复制 Python 脚本到 `~/.local/bin/`
 - 安装英文单词库到 `~/.config/wellness-reminder/english_word.json`
-- 创建并启用 systemd 用户服务
+- 创建 systemd 用户服务
+- 创建 XFCE 登录自启动项 `~/.config/autostart/wellness-reminder.desktop`
 - 配置 `linger` 实现开机自启
 
 安装完成后服务立即启动，每小时自动执行一次。
@@ -96,6 +97,15 @@ systemctl --user disable wellness-reminder.service
 | 应用运行日志 | `~/.cache/wellness-reminder.log` |
 | 英文单词库 | `~/.config/wellness-reminder/english_word.json` |
 | 复习状态 | `~/.config/wellness-reminder/state.json` |
+| XFCE 自启动项 | `~/.config/autostart/wellness-reminder.desktop` |
+
+## 自启动机制
+
+服务由 XFCE 登录自启动项（`~/.config/autostart/wellness-reminder.desktop`）在登录时通过
+`systemctl --user start wellness-reminder.service` 拉起。XFCE 会话不启动
+`graphical-session.target`，因此服务不再用 `systemctl --user enable` 挂到该 target。
+登出后服务进程虽仍驻留（linger），但脚本会检测 `xfce4-session` 进程是否存活并跳过提醒，
+不会消耗单词复习进度。
 
 ## 配置说明
 
@@ -111,6 +121,7 @@ systemctl --user disable wellness-reminder.service
 | `WARN_NONSEVERE_THRESHOLD` | 100 | 非严重警告阈值（条/小时） |
 | `EBBINGHAUS_INTERVALS_H` | [6, 24, 72, 168, 504] | 复习时间点（小时，从首次曝光起算） |
 | `X_NOISE_FILTER_SOURCES` | gdm-x-session | X 服务器噪音来源列表（只统计 (WW)/(EE) 标记的消息） |
+| `GLIB_TRASH_NOISE_COMMS` | gvfsd-trash, Thunar | GLib 回收站告警噪音来源进程（过滤缺属性 GFileInfo 的成对告警） |
 
 ## 警告分级机制
 
@@ -144,6 +155,14 @@ X 服务器（`gdm-x-session`）会把信息级 `(II)` 消息也按 warning 优�
 X_NOISE_FILTER_SOURCES = {"/usr/libexec/gdm-x-session"}
 ```
 
+### GLib 回收站噪音过滤
+
+`gvfsd-trash` 枚举回收站时，对缺少 `standard::name` 的 GFileInfo 调用 `g_file_info_get_name()`，每个回收站条目会成对产生 2 条告警（`GFileInfo created without standard::name` 与 `gfileinfo.c: ... should not be reached`，GLib 2.80 把 g_critical 也记为 PRIORITY=4）；`Thunar` 的 `standard::size` 告警同理。回收站变更（删除文件）或会话启动时会全量扫描，条数等于回收站条目数×2，属 gvfs 1.54.4 + GLib 2.80.0 的无害缺陷。按进程名 + 消息匹配忽略：
+
+```python
+GLIB_TRASH_NOISE_COMMS = {"gvfsd-trash", "Thunar"}
+```
+
 ### 通知展示规则
 
 | 日志类型 | 通知行为 |
@@ -158,10 +177,10 @@ X_NOISE_FILTER_SOURCES = {"/usr/libexec/gdm-x-session"}
 通知标题固定为「健康提醒」，正文格式：
 
 ```
-🏃 运动一下 — 🔴 错误2个 — ⚠️ 严重警告1个 — ⚠️ 警告150个 — 🔴 资源异常 — 📖 cancel /ˈkæns(ə)l/ v. 取消（计划好的事情）
+📖 cancel /ˈkæns(ə)l/ v. 取消（计划好的事情） — 🔴 错误2个 — ⚠️ 严重警告1个 — ⚠️ 警告150个 — 🔴 资源异常
 ```
 
-- 无异常时只显示：`🏃 运动一下 — 📖 cancel /ˈkæns(ə)l/ v. 取消（计划好的事情）`
+- 无异常时只显示：`📖 cancel /ˈkæns(ə)l/ v. 取消（计划好的事情）`
 - 复习的单词在末尾追加 `🔄复习` 标记
 - 有异常时 urgency 自动提升为 `critical`
 
@@ -179,7 +198,7 @@ X_NOISE_FILTER_SOURCES = {"/usr/libexec/gdm-x-session"}
 
 ## 静默时段
 
-21:00 – 07:00 期间不发送运动提醒（静默时段由 `is_quiet_hours()` 函数控制）。系统健康检查仍正常执行并记录日志，但不会弹通知。
+21:00 – 07:00 期间不发送提醒通知（静默时段由 `is_quiet_hours()` 函数控制）。系统健康检查仍正常执行并记录日志，但不会弹通知。
 
 ## 卸载
 
@@ -188,7 +207,8 @@ bash uninstall.sh
 ```
 
 卸载脚本会：
-- 停止并禁用 systemd 服务
+- 停止并移除 systemd 服务
+- 删除 XFCE 自启动项
 - 删除 Python 脚本
 - 清理应用日志
 - 询问是否删除单词库和配置目录

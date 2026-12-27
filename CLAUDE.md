@@ -6,7 +6,7 @@
 
 ## 项目概述
 
-Ubuntu 桌面系统用户服务，每小时提醒站立走动并推送一个随机英文单词（音标+词性释义），同时监控系统健康状态（CPU/内存/磁盘使用率 + journalctl 错误/警告日志分级过滤）。单词按艾宾浩斯遗忘曲线复习（6h/1d/3d/7d/21d，从首次曝光起算），复习与新词每小时交替。通过 systemd 用户服务 (`wellness-reminder.service`) 管理，开机自启。
+Ubuntu 桌面系统用户服务，每小时提醒站立走动并推送一个随机英文单词（音标+词性释义），同时监控系统健康状态（CPU/内存/磁盘使用率 + journalctl 错误/警告日志分级过滤）。单词按艾宾浩斯遗忘曲线复习（6h/1d/3d/7d/21d，从首次曝光起算），复习与新词每小时交替。通过 systemd 用户服务 (`wellness-reminder.service`) 管理，由 XFCE 登录自启动项 (`~/.config/autostart/wellness-reminder.desktop`) 拉起（XFCE 不启动 graphical-session.target，不能再靠 systemd enable）。
 
 ## 关键文件与目录
 
@@ -43,7 +43,7 @@ bash uninstall.sh
 - **静默时段**：21:00–07:00 不发送站立提醒（系统监控不受影响）
 - **单词复习**：按艾宾浩斯遗忘曲线复习（`EBBINGHAUS_INTERVALS_H`，从首次曝光起算），复习与新词每小时交替，进度记录在 `~/.config/wellness-reminder/state.json`
 - **通知退化**：notify-send 不可用时不得崩溃，记录日志即可
-- **安装路径**：程序文件 → `~/.local/bin/`，配置和数据 → `~/.config/wellness-reminder/`
+- **安装路径**：程序文件 → `~/.local/bin/`，配置和数据 → `~/.config/wellness-reminder/`，XFCE 自启动项 → `~/.config/autostart/wellness-reminder.desktop`
 - **Git 提交信息**：中文，`feat:`/`fix:`/`docs:` 前缀
 
 ## 常见任务

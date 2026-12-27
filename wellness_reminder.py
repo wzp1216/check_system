@@ -45,10 +45,29 @@ WARN_SEVERE_SOURCES = {
 }
 WARN_NONSEVERE_THRESHOLD = 100  # 非严重警告超过此数量才提示 (条/小时)
 
+# 启动瞬态保护: 服务在登录瞬间启动, 首轮若直接查"近1小时"日志, 会把开机
+# 启动期的内核/USB/登录日志噪音全部计入造成误报; 登录后桌面组件启动也会
+# 让 CPU 瞬时飙高. 服务启动后该分钟数内: journal 查询起点钳制到启动后,
+# 并跳过 CPU 阈值判定
+STARTUP_GUARD_MIN = 2
+
+# CPU 使用率采样: 多次采样取平均, 抑制单次瞬时尖峰
+CPU_SAMPLE_COUNT      = 3     # 采样次数
+CPU_SAMPLE_INTERVAL_S = 0.5   # 相邻采样间隔 (秒)
+
+# 服务进程启动时间 (模块加载时刻), 用于启动瞬态保护
+SERVICE_START = datetime.now()
+
 # X 服务器日志噪音过滤: gdm-x-session 把信息级 (II) 消息也按 warning
 # 优先级写入 journal, 造成每小时数百条假警告. 对这些来源只统计带
 # (WW) 警告 / (EE) 错误标记的消息
 X_NOISE_FILTER_SOURCES = {"/usr/libexec/gdm-x-session"}
+
+# GLib-GIO 回收站告警噪音过滤: gvfsd-trash / Thunar 枚举回收站时, 对缺少
+# standard::name / standard::size 的 GFileInfo 调用 get_name/get_size,
+# 每个条目成对产生 2 条告警 (GLib 2.80 把 g_critical 也记为 PRIORITY=4),
+# 属无害噪音. 按进程名 + 消息前缀过滤
+GLIB_TRASH_NOISE_COMMS = {"gvfsd-trash", "Thunar"}
 
 # 艾宾浩斯遗忘曲线: 单词首次曝光后, 在这些时间点各复习一次 (小时)
 EBBINGHAUS_INTERVALS_H = [6, 24, 72, 168, 504]  # 6小时 / 1天 / 3天 / 7天 / 21天
@@ -101,13 +120,21 @@ def notify_send(title: str, body: str, urgency: str = "normal",
 
 
 def is_session_available() -> bool:
-    """检查桌面会话是否真的可用 (验证 D-Bus 连通性)."""
+    """检查桌面会话是否真的可用 (D-Bus 连通 + XFCE 会话进程存活).
+
+    XFCE 下服务由登录自启动项拉起, 登出后进程仍驻留 (linger), 需确认
+    xfce4-session 进程还在, 避免登出期间空转消耗单词复习进度.
+    """
     if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
         return False
     try:
         subprocess.run(
             ["notify-send", "--version"],
             capture_output=True, timeout=3,
+        )
+        subprocess.run(
+            ["pgrep", "-x", "xfce4-session"],
+            capture_output=True, timeout=3, check=True,
         )
         return True
     except Exception:
@@ -271,7 +298,7 @@ def pick_next_word(data: list, state: dict) -> tuple[str, str] | None:
 # 系统健康检查
 # ============================================================
 def get_cpu_percent() -> float | None:
-    """获取 CPU 使用率 (基于 /proc/stat, 间隔 0.5s)."""
+    """获取 CPU 使用率 (基于 /proc/stat, 多次采样取平均, 抑制瞬时尖峰)."""
     try:
         def read_cpu():
             with open("/proc/stat", "r") as f:
@@ -280,19 +307,24 @@ def get_cpu_percent() -> float | None:
                         return [int(x) for x in line.split()[1:]]
             return None
 
-        t1 = read_cpu()
-        if not t1:
-            return None
-        time.sleep(0.5)
-        t2 = read_cpu()
-        if not t2:
+        prev = read_cpu()
+        if not prev:
             return None
 
-        idle_delta = t2[3] - t1[3]
-        total_delta = sum(t2) - sum(t1)
-        if total_delta == 0:
+        samples = []
+        for _ in range(CPU_SAMPLE_COUNT):
+            time.sleep(CPU_SAMPLE_INTERVAL_S)
+            cur = read_cpu()
+            if not cur:
+                return None
+            idle_delta = cur[3] - prev[3]
+            total_delta = sum(cur) - sum(prev)
+            if total_delta > 0:
+                samples.append((1 - idle_delta / total_delta) * 100)
+            prev = cur
+        if not samples:
             return 0.0
-        return round((1 - idle_delta / total_delta) * 100, 1)
+        return round(sum(samples) / len(samples), 1)
     except Exception as e:
         logging.warning(f"CPU 使用率获取失败: {e}")
         return None
@@ -340,9 +372,24 @@ def get_disk_usage() -> tuple[str, float] | None:
     return max_part, max_pct
 
 
-def check_journal_errors() -> tuple[int, int, int]:
+def journal_since() -> str:
+    """计算 journal 查询起点: 默认近1小时, 启动瞬态内钳制到启动后 STARTUP_GUARD_MIN 分钟.
+
+    服务在登录瞬间启动, 首轮若直接查 "1 hour ago" 会把开机启动期 (内核/USB/
+    登录等) 日志噪音全部计入, 造成严重警告误报; 钳制后首轮时间窗为空,
+    等效于跳过启动期日志.
     """
-    检查近1小时系统级 journalctl 中的警告/错误.
+    since = datetime.now() - timedelta(hours=1)
+    floor = SERVICE_START + timedelta(minutes=STARTUP_GUARD_MIN)
+    if since < floor:
+        since = floor
+        logging.info(f"启动瞬态保护: journal 查询起点钳制至 {since:%Y-%m-%d %H:%M:%S}")
+    return since.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def check_journal_errors(since: str = "1 hour ago") -> tuple[int, int, int]:
+    """
+    检查指定时间段 (默认近1小时) 系统级 journalctl 中的警告/错误.
     只查系统级 (--system), 忽略用户级应用噪音.
     使用 -o json 根据 PRIORITY 字段准确分类:
       PRIORITY 0-3 → 错误,  PRIORITY 4 → 警告.
@@ -359,7 +406,7 @@ def check_journal_errors() -> tuple[int, int, int]:
         try:
             result = subprocess.run(
                 ["journalctl", scope,
-                 "--since", "1 hour ago",
+                 "--since", since,
                  "-p", "warning",
                  "--no-pager", "-q",
                  "-o", "json"],
@@ -372,11 +419,17 @@ def check_journal_errors() -> tuple[int, int, int]:
                 try:
                     entry = json.loads(line)
                     source = entry.get("SYSLOG_IDENTIFIER", "")
+                    msg = entry.get("MESSAGE", "")
                     # X 服务器噪音过滤: 只统计带 (WW)/(EE) 标记的消息
                     if source in X_NOISE_FILTER_SOURCES:
-                        msg = entry.get("MESSAGE", "")
                         if not (msg.startswith("(WW)") or msg.startswith("(EE)")):
                             continue
+                    # GLib-GIO 回收站噪音过滤: GFileInfo 缺属性的成对告警
+                    if entry.get("_COMM", "") in GLIB_TRASH_NOISE_COMMS and (
+                            msg.startswith("GFileInfo created without standard::")
+                            or ("gfileinfo.c: line " in msg
+                                and "should not be reached" in msg)):
+                        continue
                     priority = int(entry.get("PRIORITY", 4))
                     if priority <= 3:
                         err_count += 1
@@ -417,10 +470,12 @@ def run_reminder_cycle():
     mem_pct = get_memory_percent()
     disk_info = get_disk_usage()
     disk_part, disk_pct = disk_info if disk_info else ("", 0.0)
-    jnl_err, jnl_warn_severe, jnl_warn_nonsevere = check_journal_errors()
+    jnl_err, jnl_warn_severe, jnl_warn_nonsevere = check_journal_errors(journal_since())
 
-    # ---- 3. 构建精简通知: 运动一下 -- 错误X个 -- 警告X个 -- 英文单词 ----
-    parts = ["🏃 运动一下"]
+    # ---- 3. 构建精简通知: 英文单词 -- 错误X个 -- 警告X个 ----
+    parts = []
+    if word:
+        parts.append(word)
 
     if jnl_err > 0:
         parts.append(f"🔴 错误{jnl_err}个")
@@ -433,9 +488,12 @@ def run_reminder_cycle():
     if jnl_warn_nonsevere >= WARN_NONSEVERE_THRESHOLD:
         parts.append(f"⚠️ 警告{jnl_warn_nonsevere}个")
 
-    # CPU/内存/磁盘异常时追加告警标记
+    # CPU/内存/磁盘异常时追加告警标记 (启动瞬态内跳过 CPU 阈值判定:
+    # 登录后桌面组件启动会让 CPU 持续飙高数秒, 并非真实资源异常)
+    in_startup_transient = (
+        datetime.now() - SERVICE_START < timedelta(minutes=STARTUP_GUARD_MIN))
     has_resource_issue = False
-    if cpu_pct is not None and cpu_pct > CPU_THRESHOLD:
+    if not in_startup_transient and cpu_pct is not None and cpu_pct > CPU_THRESHOLD:
         has_resource_issue = True
     if mem_pct is not None and mem_pct > MEM_THRESHOLD:
         has_resource_issue = True
@@ -443,9 +501,6 @@ def run_reminder_cycle():
         has_resource_issue = True
     if has_resource_issue:
         parts.append("🔴 资源异常")
-
-    if word:
-        parts.append(word)
 
     body = " — ".join(parts)
 
@@ -456,7 +511,10 @@ def run_reminder_cycle():
     has_issue = has_resource_issue or jnl_err > 0 or effective_warns > 20
     urgency = "critical" if has_issue else "normal"
 
-    notify_send("健康提醒", body, urgency=urgency, timeout=NOTIFY_TIMEOUT)
+    if body:
+        notify_send("健康提醒", body, urgency=urgency, timeout=NOTIFY_TIMEOUT)
+    else:
+        logging.info("无单词且无异常信息, 跳过通知")
 
     # 日志记录详细信息 (含被忽略的非严重警告)
     status_parts = []
@@ -552,7 +610,7 @@ def test_mode():
     print("=" * 55)
 
     if not is_session_available():
-        print("\n❌ 桌面会话不可用! 请在 GNOME 桌面终端中运行.")
+        print("\n❌ 桌面会话不可用! 请在桌面会话的终端中运行.")
         print(f"   DBUS_SESSION_BUS_ADDRESS = "
               f"{os.environ.get('DBUS_SESSION_BUS_ADDRESS', '(未设置)')}")
         sys.exit(1)

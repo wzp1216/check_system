@@ -1,19 +1,21 @@
 #!/bin/bash
 # ================================================================
 # Wellness Reminder - 安装脚本
-# 将服务安装为 systemd 用户服务, 开机自启
+# 将服务安装为 systemd 用户服务, 登录 XFCE 时自启动
 # ================================================================
 set -euo pipefail
 
 SCRIPT_NAME="wellness_reminder.py"
 WORD_NAME="english_word.json"
 SERVICE_NAME="wellness-reminder.service"
+AUTOSTART_NAME="wellness-reminder.desktop"
 
 # 路径
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 CONFIG_DIR="${HOME}/.config/wellness-reminder"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
+AUTOSTART_DIR="${HOME}/.config/autostart"
 
 echo "========================================"
 echo "  Wellness Reminder 安装脚本"
@@ -67,8 +69,6 @@ cat > "${SYSTEMD_USER_DIR}/${SERVICE_NAME}" << SYSTEMDEOF
 [Unit]
 Description=Wellness Reminder - 健康提醒 & 系统监控
 Documentation=https://github.com/user/wellness-reminder
-After=graphical-session.target
-PartOf=graphical-session.target
 
 [Service]
 Type=simple
@@ -76,12 +76,26 @@ ExecStart=${BIN_DIR}/${SCRIPT_NAME}
 ExecStop=/bin/kill -s TERM \$MAINPID
 Restart=on-failure
 RestartSec=30
-
-[Install]
-WantedBy=graphical-session.target
 SYSTEMDEOF
 
 echo "  ✅ 服务文件已创建: ${SYSTEMD_USER_DIR}/${SERVICE_NAME}"
+
+# --- 创建 XFCE 登录自启动项 ---
+# XFCE 会话不启动 graphical-session.target, 改由 XDG autostart 在登录时拉起服务
+echo ""
+echo ">> 创建 XFCE 自启动项..."
+
+mkdir -p "${AUTOSTART_DIR}"
+cat > "${AUTOSTART_DIR}/${AUTOSTART_NAME}" << AUTOSTARTEOF
+[Desktop Entry]
+Type=Application
+Name=Wellness Reminder
+Comment=健康提醒 & 系统监控
+Exec=systemctl --user start ${SERVICE_NAME}
+OnlyShowIn=XFCE;
+NoDisplay=true
+AUTOSTARTEOF
+echo "  ✅ 自启动项已创建: ${AUTOSTART_DIR}/${AUTOSTART_NAME}"
 
 # --- 启用 linger (允许用户服务在开机时启动) ---
 echo ""
@@ -102,7 +116,8 @@ echo ""
 echo ">> 启用 systemd 服务..."
 
 systemctl --user daemon-reload
-systemctl --user enable "${SERVICE_NAME}"
+# 清理旧版 graphical-session.target 的启用链接 (已改为 XFCE 自启动项拉起)
+systemctl --user disable "${SERVICE_NAME}" 2>/dev/null || true
 systemctl --user start "${SERVICE_NAME}"
 
 echo ""
@@ -124,4 +139,5 @@ echo ""
 echo "  应用日志:  ~/.cache/wellness-reminder.log"
 echo "  单词库:    ${CONFIG_DIR}/english_word.json"
 echo "  复习状态:  ${CONFIG_DIR}/state.json"
+echo "  自启动项:  ${AUTOSTART_DIR}/${AUTOSTART_NAME}"
 echo ""
